@@ -192,6 +192,9 @@ public:
                                  std::vector<std::uint32_t>& candidates,
                                  HullTraceCounters& counters) const;
 
+  /// Memory held by the search structure of the tracer, in bytes, without the hull it shares.
+  virtual std::size_t GetMemoryBytes() const { return 0; }
+
   /**
    * Finds every crossing of each segment with the candidate triangles. With the candidates of
    * a box and an apex, the crossings are those that Trace reports for segments that start in

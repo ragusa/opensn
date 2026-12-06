@@ -417,14 +417,15 @@ protected:
    * on other ranks. What each cell contributes, @p packed, is gathered on rank 0, which corrects
    * the cells of the whole mesh from the source outward with CorrectCellBalance and sends each
    * rank the scale factors of its cells, which scale their flux in destination_phi_. The order
-   * depends only on the mesh, so the result does not depend on the partitioning. Collective.
+   * depends only on the mesh, so the result does not depend on the partitioning. @p packed is
+   * taken over and released once gathered. Collective.
    *
    * Rank 0 adds the totals of all cells to @p summary, @p source_angle_fraction and the two
    * counts, sets @p num_cells to the number of cells of all ranks, and adds the corrected
    * leakage through the vacuum boundary to out_flow_.
    */
   void CorrectRayTracedCells(const SourcePoint& source_point,
-                             const PackedRayTracedCells& packed,
+                             PackedRayTracedCells&& packed,
                              ConservationSummary& summary,
                              double& source_angle_fraction,
                              size_t& exact_neighbor_count,
@@ -665,6 +666,8 @@ protected:
   /// The triangles of the hull by direction seen from the physical source being traced, with
   /// hull_tracer_search = "source_directions".
   std::unique_ptr<const DirectionGridTracer> hull_direction_grid_;
+  /// Memory of the largest direction grid built in this generation, in bytes.
+  std::size_t max_direction_grid_bytes_ = 0;
 
   /// Total cross section of each hull material, indexed [material][group]. The last material is
   /// the exterior, a void.

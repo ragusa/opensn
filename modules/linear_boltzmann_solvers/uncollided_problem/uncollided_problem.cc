@@ -24,6 +24,7 @@
 #include <chrono>
 #include <iomanip>
 #include <numeric>
+#include <optional>
 #include <queue>
 #include <sstream>
 #include <utility>
@@ -136,6 +137,218 @@ RunOnRoot(const Work& work)
   if (failure)
     std::rethrow_exception(failure);
   OpenSnLogicalErrorIf(failed != 0, "Uncollided generation failed on rank 0.");
+}
+
+/**
+ * True when every rank writes its own part of the uncollided flux file with MPI-IO: HDF5 is built
+ * with it and there are several ranks. Otherwise rank 0 writes the file, with the data of the
+ * other ranks gathered there. The file is the same either way.
+ */
+bool
+WritesFileInParallel()
+{
+#ifdef H5_HAVE_PARALLEL
+  return opensn::mpi_comm.size() > 1;
+#else
+  return false;
+#endif
+}
+
+/// Raises @p error_message on every rank when @p ok is false on any rank. Collective.
+void
+RequireOnEveryRank(const bool ok, const std::string& error_message)
+{
+  int all_ok = ok ? 1 : 0;
+  opensn::mpi_comm.all_reduce(all_ok, mpi::op::min<int>());
+  OpenSnLogicalErrorIf(all_ok == 0, error_message);
+}
+
+/**
+ * Creates the uncollided flux file: on every rank, with MPI-IO, when WritesFileInParallel, and
+ * otherwise on rank 0 only, the other ranks getting no handle. Collective.
+ */
+std::optional<H5FileHandle>
+CreateUncollidedFile(const std::string& file_name, const std::string& error_message)
+{
+  std::optional<H5FileHandle> file_handle;
+#ifdef H5_HAVE_PARALLEL
+  if (WritesFileInParallel())
+  {
+    const H5IdHandle access(H5Pcreate(H5P_FILE_ACCESS), H5Pclose);
+    const bool access_set =
+      access.Id() >= 0 and H5Pset_fapl_mpio(access.Id(), opensn::mpi_comm, MPI_INFO_NULL) >= 0;
+    const hid_t raw_file = access_set
+                             ? H5Fcreate(file_name.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, access.Id())
+                             : H5I_INVALID_HID;
+    if (raw_file >= 0)
+      file_handle.emplace(raw_file);
+    int all_created = raw_file >= 0 ? 1 : 0;
+    opensn::mpi_comm.all_reduce(all_created, mpi::op::min<int>());
+    OpenSnInvalidArgumentIf(all_created == 0, error_message);
+    return file_handle;
+  }
+#endif
+  RunOnRoot(
+    [&file_name, &error_message, &file_handle]()
+    {
+      const auto raw_file = H5Fcreate(file_name.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+      OpenSnInvalidArgumentIf(raw_file < 0, error_message);
+      file_handle.emplace(raw_file);
+    });
+  return file_handle;
+}
+
+#ifdef H5_HAVE_PARALLEL
+/**
+ * Writes the values of every rank, in rank order, as the one-dimensional dataset @p name, each
+ * rank writing its own part with collective MPI-IO. Returns false on this rank if a step failed.
+ * Collective.
+ */
+template <typename T>
+bool
+H5WriteRankParts1D(const hid_t file, const std::string& name, const std::vector<T>& local_values)
+{
+  const auto local_count = static_cast<std::uint64_t>(local_values.size());
+  std::vector<std::uint64_t> counts;
+  opensn::mpi_comm.all_gather(local_count, counts);
+  const auto rank = static_cast<size_t>(opensn::mpi_comm.rank());
+  const std::uint64_t offset = std::accumulate(
+    counts.begin(), counts.begin() + static_cast<std::ptrdiff_t>(rank), std::uint64_t{0});
+  const std::uint64_t total = std::accumulate(counts.begin(), counts.end(), std::uint64_t{0});
+
+  const hsize_t file_dims[1] = {static_cast<hsize_t>(total)};
+  const H5IdHandle file_space(H5Screate_simple(1, file_dims, nullptr), H5Sclose);
+  // A rank without values selects nothing but still takes part in the collective write.
+  const hsize_t memory_dims[1] = {static_cast<hsize_t>(std::max<std::uint64_t>(local_count, 1))};
+  const H5IdHandle memory_space(H5Screate_simple(1, memory_dims, nullptr), H5Sclose);
+  const H5IdHandle transfer(H5Pcreate(H5P_DATASET_XFER), H5Pclose);
+  bool ok = file_space.Id() >= 0 and memory_space.Id() >= 0 and transfer.Id() >= 0 and
+            H5Pset_dxpl_mpio(transfer.Id(), H5FD_MPIO_COLLECTIVE) >= 0;
+  const H5IdHandle dataset(ok ? H5Dcreate2(file,
+                                           name.c_str(),
+                                           get_datatype<T>(),
+                                           file_space.Id(),
+                                           H5P_DEFAULT,
+                                           H5P_DEFAULT,
+                                           H5P_DEFAULT)
+                              : H5I_INVALID_HID,
+                           H5Dclose);
+  ok = ok and dataset.Id() >= 0;
+  if (ok and local_count > 0)
+  {
+    const hsize_t start[1] = {static_cast<hsize_t>(offset)};
+    const hsize_t count[1] = {static_cast<hsize_t>(local_count)};
+    ok = H5Sselect_hyperslab(file_space.Id(), H5S_SELECT_SET, start, nullptr, count, nullptr) >= 0;
+  }
+  else if (ok)
+    ok = H5Sselect_none(file_space.Id()) >= 0 and H5Sselect_none(memory_space.Id()) >= 0;
+  const T placeholder{};
+  const T* buffer = local_values.empty() ? &placeholder : local_values.data();
+  // Every rank that created the dataset joins the collective write, even after a failed selection.
+  if (dataset.Id() >= 0)
+    ok = H5Dwrite(dataset.Id(),
+                  get_datatype<T>(),
+                  memory_space.Id(),
+                  file_space.Id(),
+                  transfer.Id(),
+                  buffer) >= 0 and
+         ok;
+  return ok;
+}
+#endif
+
+/**
+ * Writes the values of every rank, in rank order, as the one-dimensional dataset @p name of the
+ * uncollided flux file (see WritesFileInParallel). On one rank the values are written as they
+ * are; with rank 0 writing, it gathers them. Raises @p error_message on every rank on failure.
+ * Collective.
+ */
+template <typename T>
+void
+WriteRankData(const hid_t file,
+              const std::string& name,
+              const std::vector<T>& local_values,
+              const std::string& error_message)
+{
+  if (opensn::mpi_comm.size() == 1)
+  {
+    OpenSnLogicalErrorIf(not H5WriteDataset1D<T>(file, name, local_values), error_message);
+    return;
+  }
+#ifdef H5_HAVE_PARALLEL
+  if (WritesFileInParallel())
+  {
+    RequireOnEveryRank(H5WriteRankParts1D<T>(file, name, local_values), error_message);
+    return;
+  }
+#endif
+  const auto gathered = GatherOnRoot(local_values);
+  RunOnRoot(
+    [file, &name, &gathered, &error_message]()
+    { OpenSnLogicalErrorIf(not H5WriteDataset1D<T>(file, name, gathered), error_message); });
+}
+
+/// As above, for values the caller no longer needs: their storage is released once written, or
+/// once sent to rank 0.
+template <typename T>
+void
+WriteRankData(const hid_t file,
+              const std::string& name,
+              std::vector<T>&& local_values,
+              const std::string& error_message)
+{
+  if (opensn::mpi_comm.size() == 1 or WritesFileInParallel())
+  {
+    WriteRankData(file, name, static_cast<const std::vector<T>&>(local_values), error_message);
+    std::vector<T>().swap(local_values);
+    return;
+  }
+  const auto gathered = GatherOnRoot(std::move(local_values));
+  RunOnRoot(
+    [file, &name, &gathered, &error_message]()
+    { OpenSnLogicalErrorIf(not H5WriteDataset1D<T>(file, name, gathered), error_message); });
+}
+
+/**
+ * Writes the scalar attribute @p name of the uncollided flux file. @p value must be the same on
+ * every rank. Raises @p error_message on every rank on failure. Collective.
+ */
+template <typename T>
+void
+WriteFileAttribute(const hid_t file,
+                   const std::string& name,
+                   const T& value,
+                   const std::string& error_message)
+{
+  if (WritesFileInParallel())
+  {
+    RequireOnEveryRank(H5CreateAttribute<T>(file, name, value), error_message);
+    return;
+  }
+  RunOnRoot([file, &name, &value, &error_message]()
+            { OpenSnLogicalErrorIf(not H5CreateAttribute<T>(file, name, value), error_message); });
+}
+
+/**
+ * Writes the one-dimensional dataset @p name of the uncollided flux file. @p values must be the
+ * same on every rank: rank 0 writes them. Raises @p error_message on every rank on failure.
+ * Collective.
+ */
+template <typename T>
+void
+WriteFileDataset(const hid_t file,
+                 const std::string& name,
+                 const std::vector<T>& values,
+                 const std::string& error_message)
+{
+  if (WritesFileInParallel())
+  {
+    const std::vector<T> none;
+    WriteRankData(file, name, opensn::mpi_comm.rank() == 0 ? values : none, error_message);
+    return;
+  }
+  RunOnRoot([file, &name, &values, &error_message]()
+            { OpenSnLogicalErrorIf(not H5WriteDataset1D<T>(file, name, values), error_message); });
 }
 
 /**
@@ -978,6 +1191,7 @@ UncollidedProblem::Execute(const std::string& file_name,
   out_flow_ = 0.0;
 
   rays_left_mesh_ = 0;
+  max_direction_grid_bytes_ = 0;
   hull_statistics_ = HullStatistics();
   ThreadHullStatistics() = HullStatistics();
   timings_ = PhaseTimings();
@@ -994,10 +1208,10 @@ UncollidedProblem::Execute(const std::string& file_name,
     BuildMaterialHull();
   timings_.material_hull = phase_timer.GetTime() / 1000.0;
 
-  // Create h5 file. Rank 0 writes it, with the data of the other ranks gathered there.
-  std::optional<H5FileHandle> file_handle;
+  // Create the h5 file. Every rank writes its part of it with MPI-IO when HDF5 supports it;
+  // otherwise rank 0 writes it, with the data of the other ranks gathered there.
   RunOnRoot(
-    [this, &file_name, &diagnostics_file_name, &file_handle]()
+    [this, &file_name, &diagnostics_file_name]()
     {
       // The diagnostics file is written while the flux file is open, so the two must differ,
       // whatever the spelling of their paths.
@@ -1019,11 +1233,9 @@ UncollidedProblem::Execute(const std::string& file_name,
                                 GetName() + ": the diagnostics file \"" + diagnostics_file_name +
                                   "\" is the uncollided flux file \"" + file_name + "\".");
       }
-      const auto raw_file = H5Fcreate(file_name.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
-      OpenSnInvalidArgumentIf(
-        raw_file < 0, GetName() + ": failed to create uncollided flux file \"" + file_name + "\".");
-      file_handle.emplace(raw_file);
     });
+  auto file_handle = CreateUncollidedFile(
+    file_name, GetName() + ": failed to create uncollided flux file \"" + file_name + "\".");
   const hid_t file = file_handle ? file_handle->Id() : H5I_INVALID_HID;
 
   const auto& sdm = *discretization_;
@@ -1077,54 +1289,50 @@ UncollidedProblem::Execute(const std::string& file_name,
       cell_sigma_t[static_cast<size_t>(cell->local_id) * num_groups_ + g] = sigma_t[g];
   }
   // The file stores the cells of all ranks, rank after rank.
-  const auto all_global_ids = GatherOnRoot(std::move(global_ids));
-  const auto all_cell_node_counts = GatherOnRoot(std::move(cell_node_counts));
-  const auto all_nodes_x = GatherOnRoot(std::move(nodes_x));
-  const auto all_nodes_y = GatherOnRoot(std::move(nodes_y));
-  const auto all_nodes_z = GatherOnRoot(std::move(nodes_z));
-  const auto all_cell_sigma_t = GatherOnRoot(std::move(cell_sigma_t));
+  WriteRankData(file, "cell ids", std::move(global_ids), GetName() + ": failed to write cell ids.");
+  WriteRankData(file,
+                "cell node counts",
+                std::move(cell_node_counts),
+                GetName() + ": failed to write cell node counts.");
+  WriteRankData(
+    file, "nodes x", std::move(nodes_x), GetName() + ": failed to write node x coordinates.");
+  WriteRankData(
+    file, "nodes y", std::move(nodes_y), GetName() + ": failed to write node y coordinates.");
+  WriteRankData(
+    file, "nodes z", std::move(nodes_z), GetName() + ": failed to write node z coordinates.");
+  WriteRankData(file,
+                "cell sigma_t",
+                std::move(cell_sigma_t),
+                GetName() + ": failed to write total cross sections.");
   const uint64_t global_cell_count = grid_->GetGlobalNumberOfCells();
-  RunOnRoot(
-    [&]()
-    {
-      OpenSnLogicalErrorIf(not H5WriteDataset1D<uint64_t>(file, "cell ids", all_global_ids),
-                           GetName() + ": failed to write cell ids.");
-      OpenSnLogicalErrorIf(
-        not H5WriteDataset1D<uint64_t>(file, "cell node counts", all_cell_node_counts),
-        GetName() + ": failed to write cell node counts.");
-      OpenSnLogicalErrorIf(not H5WriteDataset1D<double>(file, "nodes x", all_nodes_x),
-                           GetName() + ": failed to write node x coordinates.");
-      OpenSnLogicalErrorIf(not H5WriteDataset1D<double>(file, "nodes y", all_nodes_y),
-                           GetName() + ": failed to write node y coordinates.");
-      OpenSnLogicalErrorIf(not H5WriteDataset1D<double>(file, "nodes z", all_nodes_z),
-                           GetName() + ": failed to write node z coordinates.");
-      OpenSnLogicalErrorIf(not H5WriteDataset1D<double>(file, "cell sigma_t", all_cell_sigma_t),
-                           GetName() + ": failed to write total cross sections.");
-      OpenSnLogicalErrorIf(not H5CreateAttribute<unsigned int>(file, "num groups", num_groups_),
-                           GetName() + ": failed to write group count.");
-      OpenSnLogicalErrorIf(not H5CreateAttribute<unsigned int>(file, "max moment order", ell_max_),
-                           GetName() + ": failed to write maximum moment order.");
-      // The uncollided flux of a point source depends only on sigma_t, which is the same in both
-      // modes. The mode is recorded so a collided problem pairs a forward source with a forward
-      // solve and an adjoint (detector) source with an adjoint solve.
-      OpenSnLogicalErrorIf(
-        not H5CreateAttribute<unsigned int>(file, "adjoint", options_.adjoint ? 1U : 0U),
-        GetName() + ": failed to write the transport mode.");
-      OpenSnLogicalErrorIf(
-        not H5CreateAttribute<uint64_t>(file, "global cell count", global_cell_count),
-        GetName() + ": failed to write global cell count.");
-      OpenSnLogicalErrorIf(not H5CreateAttribute<uint64_t>(
-                             file, "reflecting boundary count", reflecting_boundary_ids_.size()),
-                           GetName() + ": failed to write reflecting boundary count.");
-      if (not reflecting_boundary_ids_.empty())
-      {
-        const std::vector<uint64_t> reflecting_boundary_ids(reflecting_boundary_ids_.begin(),
-                                                            reflecting_boundary_ids_.end());
-        OpenSnLogicalErrorIf(
-          not H5WriteDataset1D<uint64_t>(file, "reflecting boundary ids", reflecting_boundary_ids),
-          GetName() + ": failed to write reflecting boundary ids.");
-      }
-    });
+  WriteFileAttribute<unsigned int>(
+    file, "num groups", num_groups_, GetName() + ": failed to write group count.");
+  WriteFileAttribute<unsigned int>(
+    file, "max moment order", ell_max_, GetName() + ": failed to write maximum moment order.");
+  // The uncollided flux of a point source depends only on sigma_t, which is the same in both
+  // modes. The mode is recorded so a collided problem pairs a forward source with a forward
+  // solve and an adjoint (detector) source with an adjoint solve.
+  WriteFileAttribute<unsigned int>(file,
+                                   "adjoint",
+                                   options_.adjoint ? 1U : 0U,
+                                   GetName() + ": failed to write the transport mode.");
+  WriteFileAttribute<uint64_t>(file,
+                               "global cell count",
+                               global_cell_count,
+                               GetName() + ": failed to write global cell count.");
+  WriteFileAttribute<uint64_t>(file,
+                               "reflecting boundary count",
+                               static_cast<uint64_t>(reflecting_boundary_ids_.size()),
+                               GetName() + ": failed to write reflecting boundary count.");
+  if (not reflecting_boundary_ids_.empty())
+  {
+    const std::vector<uint64_t> reflecting_boundary_ids(reflecting_boundary_ids_.begin(),
+                                                        reflecting_boundary_ids_.end());
+    WriteFileDataset(file,
+                     "reflecting boundary ids",
+                     reflecting_boundary_ids,
+                     GetName() + ": failed to write reflecting boundary ids.");
+  }
 
   const size_t num_source_points = source_points_.size();
   Timer progress_timer;
@@ -1215,6 +1423,15 @@ UncollidedProblem::Execute(const std::string& file_name,
       opensn::mpi_comm.all_reduce(retraced_segments, mpi::op::sum<std::uint64_t>());
     log.Log() << "Material-hull ray tracing: " << retraced_segments
               << " paths were traced again from a displaced start point";
+    // Every rank holds the whole hull, its search structure and the direction grid of the
+    // source being traced.
+    constexpr double bytes_per_megabyte = 1024.0 * 1024.0;
+    log.Log() << "Material hull memory on each rank (MB): hull " << std::fixed
+              << std::setprecision(1)
+              << static_cast<double>(hull_->GetMemoryBytes()) / bytes_per_megabyte << ", tracer "
+              << static_cast<double>(hull_tracer_->GetMemoryBytes()) / bytes_per_megabyte
+              << ", largest direction grid "
+              << static_cast<double>(max_direction_grid_bytes_) / bytes_per_megabyte;
     if (hull_tracer_statistics_)
       ReportHullStatistics();
   }
@@ -1234,6 +1451,8 @@ UncollidedProblem::Execute(const std::string& file_name,
   FinalizeBalance(file);
   if (write_diagnostics_)
     WriteDiagnostics(diagnostics_file_name);
+  // Closing the file writes what HDF5 still holds, which is part of the output.
+  file_handle.reset();
   timings_.output = phase_timer.GetTime() / 1000.0;
 
   // Wall time of rank 0 in each phase. The phases are collective, so the other ranks spend
@@ -1725,6 +1944,8 @@ UncollidedProblem::BuildHullDirectionGrid(const SourcePoint& source_point)
     return;
   }
   const std::scoped_lock lock(hull_statistics_mutex_);
+  max_direction_grid_bytes_ =
+    std::max(max_direction_grid_bytes_, hull_direction_grid_->GetMemoryBytes());
   ++hull_statistics_.counters.candidate_sets;
   hull_statistics_.counters.candidate_triangles += hull_direction_grid_->GetNumEntries();
   if (hull_tracer_statistics_)
@@ -2268,7 +2489,7 @@ UncollidedProblem::PackRayTracedCells(const SourcePoint& source_point,
 
 void
 UncollidedProblem::CorrectRayTracedCells(const SourcePoint& source_point,
-                                         const PackedRayTracedCells& packed,
+                                         PackedRayTracedCells&& packed,
                                          ConservationSummary& summary,
                                          double& source_angle_fraction,
                                          size_t& exact_neighbor_count,
@@ -2284,8 +2505,10 @@ UncollidedProblem::CorrectRayTracedCells(const SourcePoint& source_point,
 
   const size_t num_local_cells = near_spls_.size();
 
-  const auto keys = GatherOnRoot(packed.keys);
-  const auto values = GatherOnRoot(packed.values);
+  // Taken over, so that one rank keeps no second copy and several ranks release theirs once sent.
+  auto local = std::move(packed);
+  const auto keys = GatherOnRoot(std::move(local.keys));
+  const auto values = GatherOnRoot(std::move(local.values));
   const int num_ranks = opensn::mpi_comm.size();
   OpenSnLogicalErrorIf(num_local_cells * num_groups_ >
                          static_cast<size_t>(std::numeric_limits<int>::max()),
@@ -2883,7 +3106,7 @@ UncollidedProblem::RaytraceNearSourceRegion(const SourcePoint& source_point)
     phase_timer.Reset();
     if (conservation_correction_)
       CorrectRayTracedCells(source_point,
-                            packed,
+                            std::move(packed),
                             summary,
                             source_angle_fraction,
                             exact_neighbor_count,
@@ -4002,27 +4225,16 @@ UncollidedProblem::WriteFluxMoments(hid_t file)
 {
   CALI_CXX_MARK_SCOPE("WriteFluxMoments");
 
-  // On one rank the local vectors are written as they are, without a copy. On several ranks,
-  // rank 0 gathers one dataset at a time and releases it before gathering the next.
-  const auto write = [file](const std::string& name,
-                            const std::vector<double>& local_values,
-                            const std::string& message)
-  {
-    if (opensn::mpi_comm.size() == 1)
-    {
-      OpenSnLogicalErrorIf(not H5WriteDataset1D<double>(file, name, local_values), message);
-      return;
-    }
-    const auto gathered = GatherOnRoot(local_values);
-    RunOnRoot(
-      [file, &name, &gathered, &message]()
-      { OpenSnLogicalErrorIf(not H5WriteDataset1D<double>(file, name, gathered), message); });
-  };
-  write("0,0", phi_new_local_, GetName() + ": failed to write uncollided scalar flux.");
+  // Every rank writes its own part of each moment (see WriteRankData): on one rank the local
+  // vectors are written without a copy, and when rank 0 writes the file it gathers one moment at
+  // a time.
+  WriteRankData(
+    file, "0,0", phi_new_local_, GetName() + ": failed to write uncollided scalar flux.");
   for (size_t i = 0; i < moment_names_.size(); ++i)
-    write(moment_names_[i],
-          accumulated_moments_[i],
-          GetName() + ": failed to write uncollided moment \"" + moment_names_[i] + "\".");
+    WriteRankData(file,
+                  moment_names_[i],
+                  accumulated_moments_[i],
+                  GetName() + ": failed to write uncollided moment \"" + moment_names_[i] + "\".");
 }
 
 void
@@ -4074,19 +4286,17 @@ UncollidedProblem::FinalizeBalance(hid_t file)
             << " Balance (Production - Loss) = " << balance << "\n"
             << " Conservation error          = " << conservation_error << "\n\n";
 
-  // Write balance parameters to h5
-  RunOnRoot(
-    [this, file, total_removal]()
-    {
-      OpenSnLogicalErrorIf(not H5CreateAttribute<double>(file, "production", production_),
-                           GetName() + ": failed to write uncollided production rate.");
-      OpenSnLogicalErrorIf(not H5CreateAttribute<double>(file, "removal", total_removal),
-                           GetName() + ": failed to write uncollided removal rate.");
-      OpenSnLogicalErrorIf(not H5CreateAttribute<double>(file, "out-flow", out_flow_),
-                           GetName() + ": failed to write uncollided outflow rate.");
-      OpenSnLogicalErrorIf(not H5CreateAttribute<double>(file, "source strength", source_strength_),
-                           GetName() + ": failed to write uncollided source strength.");
-    });
+  // Write balance parameters to h5. The rates are the totals of all ranks on every rank.
+  WriteFileAttribute<double>(
+    file, "production", production_, GetName() + ": failed to write uncollided production rate.");
+  WriteFileAttribute<double>(
+    file, "removal", total_removal, GetName() + ": failed to write uncollided removal rate.");
+  WriteFileAttribute<double>(
+    file, "out-flow", out_flow_, GetName() + ": failed to write uncollided outflow rate.");
+  WriteFileAttribute<double>(file,
+                             "source strength",
+                             source_strength_,
+                             GetName() + ": failed to write uncollided source strength.");
 }
 
 } // namespace opensn

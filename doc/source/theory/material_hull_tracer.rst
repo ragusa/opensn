@@ -447,17 +447,22 @@ ready when the cells upwind of it are done, and among the ready cells the lowest
 global id goes first. The scale factors are then sent back to the ranks, which
 scale their fluxes. The order depends only on the mesh, so the fluxes, and the
 round-off of the totals, do not depend on the partitioning. Rank 0 holds
-:math:`O(\text{faces} \times \text{groups})` numbers during the correction,
-which is less than the flux moments it gathers to write the output file.
+:math:`O(\text{faces} \times \text{groups})` numbers of every cell during the
+correction.
 
-Two more things make the run collective:
+More things make the run collective:
 
 - The orientation of a face is decided by the cell with the lower global id. On
   a partition boundary that cell can be a ghost; the rank then decides from the
   ghost's copy of the face, which has the same vertices and therefore the same
   centroid and normal as on the rank that owns it.
-- Rank 0 creates and writes the output file. A failure there is rethrown on
-  every rank, so that no rank waits for a rank that has stopped.
+- When HDF5 is built with MPI-IO, every rank writes its own cells into the
+  output file, with collective writes at offsets that follow from the cell
+  counts of the lower ranks, so the file holds the cells of all ranks, rank
+  after rank, and nothing is gathered. Otherwise rank 0 creates and writes the
+  file, gathering one dataset at a time, and a failure there is rethrown on
+  every rank, so that no rank waits for a rank that has stopped. The file is
+  the same either way.
 - The work of a rank on its own cells makes no MPI call: the tracing, the
   projection of the image sources and the accumulation of the moments. A
   failure in it on one rank, such as a path with inconsistent crossings, is
