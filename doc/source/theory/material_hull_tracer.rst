@@ -441,14 +441,24 @@ one batch at a time.
 inputs are the corrected leakage of the cells upwind and a few numbers of the
 cell itself: its raw leakages, the integral of its projected flux, its total
 cross section and the part of the source emitted into it.
-``CorrectRayTracedCells`` gathers these numbers from all ranks on rank 0, where
-the cells of the whole mesh are corrected from the source outward: a cell is
-ready when the cells upwind of it are done, and among the ready cells the lowest
-global id goes first. The scale factors are then sent back to the ranks, which
-scale their fluxes. The order depends only on the mesh, so the fluxes, and the
-round-off of the totals, do not depend on the partitioning. Rank 0 holds
-:math:`O(\text{faces} \times \text{groups})` numbers of every cell during the
-correction.
+The cells must be corrected one after the other, from the source outward: a
+cell is ready when the cells upwind of it are done, and among the ready cells
+the lowest global id goes first. The groups, however, are independent: the
+correction of a group reads nothing of the other groups. ``CorrectRayTracedCells``
+therefore splits the groups into contiguous ranges over the first
+:math:`\min(\text{groups}, \text{ranks})` ranks. Each of these ranks receives
+the face data of every cell (orientation, neighbor, whether the face is on a
+vacuum boundary) and the numbers of every cell in its own groups, corrects the
+whole mesh in its groups, and sends each rank the scale factors of its cells,
+which scale their fluxes. With 64 groups on 64 ranks or more, each of 64 ranks
+corrects one group: the serial work and the memory of the correction are
+divided by 64. The order depends only on the mesh and the arithmetic of a group
+is the same whichever rank does it, so the fluxes do not depend on the
+partitioning or on the number of ranks; only the totals that are summed over
+groups for the report (the outflow, the sums of the summary) change in the last
+digits. Rank 0 keeps the totals that do not depend on the group, and gathers
+the summary and, when a diagnostics file is written, the scale factors of every
+cell and group.
 
 More things make the run collective:
 

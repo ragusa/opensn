@@ -2285,22 +2285,24 @@ UncollidedProblem::CorrectCellBalance(const std::uint64_t cell_global_id,
                                       std::vector<double>& alpha,
                                       std::vector<char>& leakage_fallback,
                                       ConservationSummary& summary,
-                                      double& out_flow) const
+                                      double& out_flow,
+                                      const size_t first_group) const
 {
   constexpr auto FOINCOMING = FaceOrientation::INCOMING;
   constexpr auto FOOUTGOING = FaceOrientation::OUTGOING;
   const size_t cell_num_faces = orientations.size();
+  const size_t num_groups = sigma_t.size();
   bool cell_current_mismatched = false;
 
   // Incoming leakage contributes to the available cell source.
   for (size_t f = 0; f < cell_num_faces; ++f)
     if (orientations[f] == FOINCOMING)
-      for (size_t g = 0; g < num_groups_; ++g)
+      for (size_t g = 0; g < num_groups; ++g)
         source[g] += leakage[f][g];
 
-  alpha.assign(num_groups_, 1.0);
-  leakage_fallback.assign(num_groups_, 0);
-  for (size_t g = 0; g < num_groups_; ++g)
+  alpha.assign(num_groups, 1.0);
+  leakage_fallback.assign(num_groups, 0);
+  for (size_t g = 0; g < num_groups; ++g)
   {
     double outgoing_leakage = 0.0;
     for (size_t f = 0; f < cell_num_faces; ++f)
@@ -2313,7 +2315,8 @@ UncollidedProblem::CorrectCellBalance(const std::uint64_t cell_global_id,
                          GetName() +
                            ": near-source ray tracing produced an invalid removal for "
                            "cell " +
-                           std::to_string(cell_global_id) + ", group " + std::to_string(g) + ".");
+                           std::to_string(cell_global_id) + ", group " +
+                           std::to_string(first_group + g) + ".");
 
     const bool use_leakage_fallback = raw_removal <= removal_tolerance and source[g] > 0.0;
     alpha[g] = use_leakage_fallback ? 1.0 : (raw_removal > 0.0 ? source[g] / raw_removal : 1.0);
@@ -2322,7 +2325,8 @@ UncollidedProblem::CorrectCellBalance(const std::uint64_t cell_global_id,
                          GetName() +
                            ": near-source conservation produced an invalid scale "
                            "factor for cell " +
-                           std::to_string(cell_global_id) + ", group " + std::to_string(g) + ".");
+                           std::to_string(cell_global_id) + ", group " +
+                           std::to_string(first_group + g) + ".");
 
     const double relative_change = std::abs(alpha[g] - 1.0);
     constexpr double significant_relative_change = 0.01;
@@ -2388,7 +2392,7 @@ UncollidedProblem::CorrectCellBalance(const std::uint64_t cell_global_id,
     {
       summary.largest_change = relative_change;
       summary.largest_change_cell = cell_global_id;
-      summary.largest_change_group = g;
+      summary.largest_change_group = first_group + g;
       summary.largest_change_alpha = alpha[g];
     }
     if (summary.keep_cells)
@@ -2411,6 +2415,21 @@ namespace
 constexpr std::uint64_t is_source_flag = 1;
 constexpr std::uint64_t is_exact_neighbor_flag = 2;
 constexpr std::uint64_t integrated_exactly_flag = 4;
+
+/// Number of ranks that correct the ray-traced cells, each in a contiguous range of groups.
+size_t
+NumCorrectionRanks(const size_t num_groups)
+{
+  return std::min(num_groups, static_cast<size_t>(opensn::mpi_comm.size()));
+}
+
+/// First group corrected by rank @p rank of @p num_correction_ranks; @p num_correction_ranks
+/// itself gives @p num_groups.
+size_t
+CorrectionFirstGroup(const size_t rank, const size_t num_correction_ranks, const size_t num_groups)
+{
+  return rank * num_groups / num_correction_ranks;
+}
 } // namespace
 
 void
@@ -2426,14 +2445,26 @@ UncollidedProblem::PackRayTracedCells(const SourcePoint& source_point,
   const auto& sdm = *discretization_;
   const std::vector<double>& strength = source_point.strength;
   auto& local_keys = packed.keys;
-  auto& local_values = packed.values;
+  const size_t num_correction_ranks = NumCorrectionRanks(num_groups_);
+  packed.values.resize(num_correction_ranks);
+  // Appends the entries of the groups of each correcting rank to its values.
+  const auto PushByRank = [&packed, num_correction_ranks, this](const auto& by_group)
+  {
+    for (size_t owner = 0; owner < num_correction_ranks; ++owner)
+      for (size_t g = CorrectionFirstGroup(owner, num_correction_ranks, num_groups_);
+           g < CorrectionFirstGroup(owner + 1, num_correction_ranks, num_groups_);
+           ++g)
+        packed.values[owner].push_back(by_group[g]);
+  };
 
   // What the correction needs from each cell, in the order of near_spls_. Integers: global id,
   // number of faces, flags, and for each face its orientation, whether it is a vacuum boundary
-  // face, the global id of the cell beyond it and the index of the face in that cell. Reals: the
-  // ray-traced leakage of each face and group, then the integral of the projected flux, the total
-  // cross section and the point-source rate for each group, then the fraction of the source
-  // emitted into the cell.
+  // face, the global id of the cell beyond it and the index of the face in that cell. Reals, for
+  // the groups of each correcting rank: the ray-traced leakage of each face and group, then the
+  // integral of the projected flux, the total cross section and the point-source rate for each
+  // group, then the fraction of the source emitted into the cell.
+  std::vector<double> projected_integral(num_groups_);
+  std::vector<double> source(num_groups_);
   for (size_t k = 0; k < raw_cells.size(); ++k)
   {
     const size_t c = near_spls_[begin + k];
@@ -2457,28 +2488,27 @@ UncollidedProblem::PackRayTracedCells(const SourcePoint& source_point,
       local_keys.push_back(face.has_neighbor ? static_cast<std::uint64_t>(
                                                  face.GetNeighborAdjacentFaceIndex(grid_.get()))
                                              : 0);
-      for (size_t g = 0; g < num_groups_; ++g)
-        local_values.push_back(raw.leakage[f][g]);
+      PushByRank(raw.leakage[f]);
     }
 
     const auto& IntV_shapeI = unit_cell_matrices_[c].intV_shapeI;
     for (size_t g = 0; g < num_groups_; ++g)
     {
-      double projected_integral = 0.0;
+      projected_integral[g] = 0.0;
       for (size_t i = 0; i < raw.phi[g].Rows(); ++i)
-        projected_integral += IntV_shapeI(i) * raw.phi[g](i);
-      local_values.push_back(projected_integral);
+        projected_integral[g] += IntV_shapeI(i) * raw.phi[g](i);
     }
-    const auto& sigma_t = cell_transport_views_[c].GetXS().GetSigmaTotal();
-    for (size_t g = 0; g < num_groups_; ++g)
-      local_values.push_back(sigma_t[g]);
+    PushByRank(projected_integral);
+    PushByRank(cell_transport_views_[c].GetXS().GetSigmaTotal());
     // Each cell of the source receives the fraction of the source emitted into the solid angle
     // it subtends.
     const double angle_fraction =
       raw.is_source_cell ? SubtendedAngleFraction(cell, source_point.location) : 0.0;
     for (size_t g = 0; g < num_groups_; ++g)
-      local_values.push_back(strength[g] * angle_fraction);
-    local_values.push_back(angle_fraction);
+      source[g] = strength[g] * angle_fraction;
+    PushByRank(source);
+    for (auto& values : packed.values)
+      values.push_back(angle_fraction);
 
     // The projected flux, which CorrectRayTracedCells scales.
     for (size_t g = 0; g < num_groups_; ++g)
@@ -2502,175 +2532,511 @@ UncollidedProblem::CorrectRayTracedCells(const SourcePoint& source_point,
   constexpr auto FOOUTGOING = FaceOrientation::OUTGOING;
   constexpr auto FOPARALLEL = FaceOrientation::PARALLEL;
   constexpr std::uint64_t no_neighbor = std::numeric_limits<std::uint64_t>::max();
+  constexpr size_t no_cell = std::numeric_limits<size_t>::max();
 
   const size_t num_local_cells = near_spls_.size();
+  const auto num_ranks = static_cast<size_t>(opensn::mpi_comm.size());
+  const auto rank = static_cast<size_t>(opensn::mpi_comm.rank());
+  // The ranks below num_correction_ranks each correct the groups first_group to
+  // first_group + num_owned_groups - 1 of every cell.
+  const size_t num_correction_ranks = NumCorrectionRanks(num_groups_);
+  const bool corrects = rank < num_correction_ranks;
+  const size_t first_group =
+    corrects ? CorrectionFirstGroup(rank, num_correction_ranks, num_groups_) : 0;
+  const size_t num_owned_groups =
+    corrects ? CorrectionFirstGroup(rank + 1, num_correction_ranks, num_groups_) - first_group : 0;
+  const auto OwnedGroupCount = [num_correction_ranks, this](const size_t owner)
+  {
+    return CorrectionFirstGroup(owner + 1, num_correction_ranks, num_groups_) -
+           CorrectionFirstGroup(owner, num_correction_ranks, num_groups_);
+  };
 
-  // Taken over, so that one rank keeps no second copy and several ranks release theirs once sent.
+  // Taken over, so that its storage is released once sent.
   auto local = std::move(packed);
-  const auto keys = GatherOnRoot(std::move(local.keys));
-  const auto values = GatherOnRoot(std::move(local.values));
-  const int num_ranks = opensn::mpi_comm.size();
-  OpenSnLogicalErrorIf(num_local_cells * num_groups_ >
-                         static_cast<size_t>(std::numeric_limits<int>::max()),
-                       GetName() + ": too many cells and groups on one rank.");
-  std::vector<int> cells_per_rank(num_ranks, 0);
-  opensn::mpi_comm.all_gather(static_cast<int>(num_local_cells), cells_per_rank);
+  local.values.resize(num_correction_ranks);
 
-  // Scale factor of each cell and group, in the gathered order.
-  std::vector<double> all_alpha;
-  RunOnRoot(
+  // Sizes of what each rank sends: its number of cells, its keys and its values for each
+  // correcting rank. Every message must fit an int count.
+  const size_t stride = 2 + num_correction_ranks;
+  std::vector<std::uint64_t> local_sizes = {num_local_cells, local.keys.size()};
+  for (const auto& values : local.values)
+    local_sizes.push_back(values.size());
+  std::vector<std::uint64_t> sizes(num_ranks * stride, 0);
+  opensn::mpi_comm.all_gather(
+    local_sizes.data(), static_cast<int>(stride), sizes.data(), static_cast<int>(stride));
+  constexpr auto max_count = static_cast<std::uint64_t>(std::numeric_limits<int>::max());
+  bool fits = true;
+  for (size_t r = 0; r < num_ranks; ++r)
+  {
+    fits = fits and sizes[r * stride] * num_groups_ <= max_count;
+    for (size_t k = 1; k < stride; ++k)
+      fits = fits and sizes[r * stride + k] <= max_count;
+  }
+  std::uint64_t all_cells = 0;
+  for (size_t r = 0; r < num_ranks; ++r)
+    all_cells += sizes[r * stride];
+  // The diagnostics of each correcting rank go to rank 0 in one message.
+  if (summary.keep_cells and num_ranks > 1)
+    fits = fits and all_cells * OwnedGroupCount(0) <= max_count;
+  OpenSnLogicalErrorIf(not fits,
+                       GetName() + ": too much ray-traced data on one rank for the conservation "
+                                   "correction; use more ranks.");
+  // First cell of each rank in the order of the correcting ranks: rank after rank.
+  std::vector<size_t> rank_first_cell(num_ranks + 1, 0);
+  for (size_t r = 0; r < num_ranks; ++r)
+    rank_first_cell[r + 1] = rank_first_cell[r] + sizes[r * stride];
+  const size_t total_cells = rank_first_cell[num_ranks];
+  num_cells = total_cells;
+
+  // Each correcting rank receives the keys of every rank and the values of every rank in its
+  // groups.
+  constexpr int keys_tag = 7652;
+  constexpr int values_tag = 7653;
+  constexpr int alpha_tag = 7654;
+  constexpr int diagnostics_tag = 7655;
+  std::vector<std::vector<std::uint64_t>> rank_keys(corrects ? num_ranks : 0);
+  std::vector<std::vector<double>> rank_values(corrects ? num_ranks : 0);
+  {
+    std::vector<mpi::Request> requests;
+    if (corrects)
+      for (size_t r = 0; r < num_ranks; ++r)
+        if (r != rank)
+        {
+          rank_keys[r].resize(sizes[r * stride + 1]);
+          rank_values[r].resize(sizes[r * stride + 2 + rank]);
+          if (not rank_keys[r].empty())
+            requests.push_back(opensn::mpi_comm.irecv(static_cast<int>(r),
+                                                      mpi::Tag{keys_tag},
+                                                      rank_keys[r].data(),
+                                                      static_cast<int>(rank_keys[r].size())));
+          if (not rank_values[r].empty())
+            requests.push_back(opensn::mpi_comm.irecv(static_cast<int>(r),
+                                                      mpi::Tag{values_tag},
+                                                      rank_values[r].data(),
+                                                      static_cast<int>(rank_values[r].size())));
+        }
+    for (size_t owner = 0; owner < num_correction_ranks; ++owner)
+      if (owner != rank)
+      {
+        if (not local.keys.empty())
+          requests.push_back(opensn::mpi_comm.isend(static_cast<int>(owner),
+                                                    mpi::Tag{keys_tag},
+                                                    local.keys.data(),
+                                                    static_cast<int>(local.keys.size())));
+        if (not local.values[owner].empty())
+          requests.push_back(opensn::mpi_comm.isend(static_cast<int>(owner),
+                                                    mpi::Tag{values_tag},
+                                                    local.values[owner].data(),
+                                                    static_cast<int>(local.values[owner].size())));
+      }
+    mpi::wait_all(requests);
+  }
+  if (corrects)
+  {
+    rank_keys[rank] = std::move(local.keys);
+    rank_values[rank] = std::move(local.values[rank]);
+  }
+  local = PackedRayTracedCells();
+
+  // Scale factor of each cell and owned group, in the order of the cells of all ranks.
+  std::vector<double> owned_alpha;
+  ConservationSummary owned_summary;
+  owned_summary.keep_cells = summary.keep_cells;
+  // Position, in the order of correction, of the pair with the largest change in owned_summary.
+  size_t largest_change_position = no_cell;
+  RunOnEveryRank(
     [&]()
     {
-      struct TracedCell
-      {
-        std::uint64_t global_id = 0;
-        std::uint64_t flags = 0;
-        std::vector<FaceOrientation> orientations;
-        std::vector<bool> vacuum_boundary_faces;
-        std::vector<std::uint64_t> neighbors;
-        std::vector<size_t> neighbor_faces;
-        std::vector<std::vector<double>> leakage;
-        std::vector<double> projected_integral;
-        std::vector<double> sigma_t;
-        std::vector<double> source;
-        double angle_fraction = 0.0;
-        /// Number of incoming faces whose upwind cell has not been corrected yet.
-        size_t pending_inflows = 0;
-      };
+      if (not corrects)
+        return;
 
-      std::vector<TracedCell> cells;
-      std::unordered_map<std::uint64_t, size_t> cell_index;
-      size_t key = 0;
-      size_t value = 0;
-      while (key < keys.size())
+      // The cells of all ranks, rank after rank. The faces of cell n are face_begin[n] to
+      // face_begin[n + 1] - 1, and its values in the owned groups start at cell_values[n]: the
+      // leakage of each face and group, then the projected-flux integral, the total cross
+      // section and the source of each group, then the fraction of the source emitted into it.
+      std::vector<std::uint64_t> global_ids;
+      std::vector<std::uint8_t> flags;
+      std::vector<size_t> face_begin = {0};
+      std::vector<FaceOrientation> face_orientations;
+      std::vector<char> face_vacuum;
+      std::vector<std::uint64_t> face_neighbors;
+      std::vector<std::uint32_t> face_neighbor_faces;
+      std::vector<double*> cell_values;
+      global_ids.reserve(total_cells);
+      flags.reserve(total_cells);
+      face_begin.reserve(total_cells + 1);
+      cell_values.reserve(total_cells);
+      for (size_t r = 0; r < num_ranks; ++r)
       {
-        TracedCell cell;
-        cell.global_id = keys[key++];
-        const size_t cell_num_faces = keys[key++];
-        cell.flags = keys[key++];
-        cell.leakage.assign(cell_num_faces, std::vector<double>(num_groups_));
-        for (size_t f = 0; f < cell_num_faces; ++f)
+        const auto& keys = rank_keys[r];
+        auto& values = rank_values[r];
+        size_t key = 0;
+        size_t value = 0;
+        while (key + 3 <= keys.size())
         {
-          const auto orientation = keys[key++];
-          cell.orientations.push_back(
-            orientation == 2 ? FOOUTGOING : (orientation == 1 ? FOINCOMING : FOPARALLEL));
-          cell.vacuum_boundary_faces.push_back(keys[key++] != 0);
-          cell.neighbors.push_back(keys[key++]);
-          cell.neighbor_faces.push_back(keys[key++]);
-          if (cell.orientations.back() == FOINCOMING and cell.neighbors.back() != no_neighbor)
-            ++cell.pending_inflows;
-          for (size_t g = 0; g < num_groups_; ++g)
-            cell.leakage[f][g] = values[value++];
+          global_ids.push_back(keys[key++]);
+          const size_t cell_num_faces = keys[key++];
+          flags.push_back(static_cast<std::uint8_t>(keys[key++]));
+          OpenSnLogicalErrorIf(key + 4 * cell_num_faces > keys.size(),
+                               GetName() + ": the ray-traced cells received are inconsistent.");
+          for (size_t f = 0; f < cell_num_faces; ++f)
+          {
+            const auto orientation = keys[key++];
+            face_orientations.push_back(
+              orientation == 2 ? FOOUTGOING : (orientation == 1 ? FOINCOMING : FOPARALLEL));
+            face_vacuum.push_back(keys[key++] != 0 ? 1 : 0);
+            face_neighbors.push_back(keys[key++]);
+            face_neighbor_faces.push_back(static_cast<std::uint32_t>(keys[key++]));
+          }
+          face_begin.push_back(face_orientations.size());
+          cell_values.push_back(values.data() + value);
+          value += (cell_num_faces + 3) * num_owned_groups + 1;
         }
-        for (auto* per_group : {&cell.projected_integral, &cell.sigma_t, &cell.source})
-          for (size_t g = 0; g < num_groups_; ++g)
-            per_group->push_back(values[value++]);
-        cell.angle_fraction = values[value++];
-        cell_index[cell.global_id] = cells.size();
-        cells.push_back(std::move(cell));
+        OpenSnLogicalErrorIf(key != keys.size() or value != values.size() or
+                               global_ids.size() != rank_first_cell[r + 1],
+                             GetName() + ": the ray-traced cells received are inconsistent.");
+        std::vector<std::uint64_t>().swap(rank_keys[r]);
       }
-      OpenSnLogicalErrorIf(key != keys.size() or value != values.size(),
-                           GetName() + ": the gathered ray-traced cells are inconsistent.");
-      num_cells = cells.size();
+
+      // The cell beyond each face, by position.
+      std::vector<std::pair<std::uint64_t, size_t>> by_global_id(total_cells);
+      for (size_t n = 0; n < total_cells; ++n)
+        by_global_id[n] = {global_ids[n], n};
+      std::sort(by_global_id.begin(), by_global_id.end());
+      std::vector<size_t> face_neighbor_cells(face_neighbors.size(), no_cell);
+      for (size_t k = 0; k < face_neighbors.size(); ++k)
+        if (face_neighbors[k] != no_neighbor)
+        {
+          const auto found =
+            std::lower_bound(by_global_id.begin(),
+                             by_global_id.end(),
+                             std::pair<std::uint64_t, size_t>{face_neighbors[k], 0});
+          OpenSnLogicalErrorIf(found == by_global_id.end() or found->first != face_neighbors[k],
+                               GetName() + ": cell " + std::to_string(face_neighbors[k]) +
+                                 " is next to a ray-traced cell but was not ray traced.");
+          face_neighbor_cells[k] = found->second;
+        }
+      std::vector<std::pair<std::uint64_t, size_t>>().swap(by_global_id);
+      std::vector<std::uint64_t>().swap(face_neighbors);
+
+      // Number of incoming faces of each cell whose upwind cell has not been corrected yet.
+      std::vector<size_t> pending_inflows(total_cells, 0);
+      for (size_t n = 0; n < total_cells; ++n)
+        for (size_t k = face_begin[n]; k < face_begin[n + 1]; ++k)
+          if (face_orientations[k] == FOINCOMING and face_neighbor_cells[k] != no_cell)
+            ++pending_inflows[n];
 
       // Correct the cells from the source outward: a cell is ready once the cells upwind of it
       // are corrected. Among the ready cells the lowest global id goes first, so that the order,
       // and with it the round-off of the totals, does not depend on the partitioning.
       using ReadyCell = std::pair<std::uint64_t, size_t>;
       std::priority_queue<ReadyCell, std::vector<ReadyCell>, std::greater<>> ready;
-      for (size_t idx = 0; idx < cells.size(); ++idx)
-        if (cells[idx].pending_inflows == 0)
-          ready.emplace(cells[idx].global_id, idx);
+      for (size_t n = 0; n < total_cells; ++n)
+        if (pending_inflows[n] == 0)
+          ready.emplace(global_ids[n], n);
 
-      all_alpha.assign(cells.size() * num_groups_, 1.0);
+      const size_t num_groups = num_owned_groups;
+      owned_alpha.assign(total_cells * num_groups, 1.0);
+      std::vector<FaceOrientation> orientations;
+      std::vector<bool> vacuum_boundary_faces;
+      std::vector<std::vector<double>> leakage;
+      std::vector<double> projected_integral(num_groups);
+      std::vector<double> sigma_t(num_groups);
+      std::vector<double> source(num_groups);
       std::vector<double> alpha;
       std::vector<char> leakage_fallback;
       size_t num_corrected = 0;
       while (not ready.empty())
       {
-        const size_t idx = ready.top().second;
+        const size_t n = ready.top().second;
         ready.pop();
-        auto& cell = cells[idx];
-        const size_t cell_num_faces = cell.orientations.size();
+        const size_t cell_num_faces = face_begin[n + 1] - face_begin[n];
+        double* const values = cell_values[n];
 
-        // Retrieve leakage in from incoming faces. Nothing enters through a boundary face.
+        orientations.assign(face_orientations.begin() + static_cast<std::ptrdiff_t>(face_begin[n]),
+                            face_orientations.begin() +
+                              static_cast<std::ptrdiff_t>(face_begin[n + 1]));
+        vacuum_boundary_faces.resize(cell_num_faces);
+        leakage.resize(cell_num_faces);
         for (size_t f = 0; f < cell_num_faces; ++f)
-          if (cell.orientations[f] == FOINCOMING and cell.neighbors[f] != no_neighbor)
-          {
-            const auto& upwind = cells[cell_index.at(cell.neighbors[f])];
-            OpenSnLogicalErrorIf(upwind.orientations.at(cell.neighbor_faces[f]) != FOOUTGOING,
-                                 GetName() + ": cells " + std::to_string(cell.global_id) + " and " +
-                                   std::to_string(upwind.global_id) +
-                                   " disagree on the orientation of their common face.");
-            cell.leakage[f] = upwind.leakage[cell.neighbor_faces[f]];
-          }
-
-        if ((cell.flags & is_exact_neighbor_flag) != 0)
-          ++((cell.flags & integrated_exactly_flag) != 0 ? exact_neighbor_count
-                                                         : exact_neighbor_fallback_count);
-        if ((cell.flags & is_source_flag) != 0)
         {
-          source_angle_fraction += cell.angle_fraction;
-          if ((cell.flags & integrated_exactly_flag) == 0)
-            log.Log0Warning() << GetName() << ": cell " << cell.global_id
-                              << " containing the point source at "
-                              << source_point.location.PrintStr()
-                              << " has a face that is not directly visible from the source. Its "
-                                 "flux is projected from quadrature points, which is inaccurate "
-                                 "near the source.";
+          const size_t k = face_begin[n] + f;
+          vacuum_boundary_faces[f] = face_vacuum[k] != 0;
+          // The leakage in through an incoming face is the corrected leakage of the upwind cell.
+          // Nothing enters through a boundary face.
+          const double* face_leakage = values + f * num_groups;
+          if (face_orientations[k] == FOINCOMING and face_neighbor_cells[k] != no_cell)
+          {
+            const size_t upwind = face_neighbor_cells[k];
+            const size_t upwind_face = face_begin[upwind] + face_neighbor_faces[k];
+            OpenSnLogicalErrorIf(face_neighbor_faces[k] >=
+                                     face_begin[upwind + 1] - face_begin[upwind] or
+                                   face_orientations[upwind_face] != FOOUTGOING,
+                                 GetName() + ": cells " + std::to_string(global_ids[n]) + " and " +
+                                   std::to_string(global_ids[upwind]) +
+                                   " disagree on the orientation of their common face.");
+            face_leakage = cell_values[upwind] + face_neighbor_faces[k] * num_groups;
+          }
+          leakage[f].assign(face_leakage, face_leakage + num_groups);
+        }
+        const double* per_group = values + cell_num_faces * num_groups;
+        projected_integral.assign(per_group, per_group + num_groups);
+        sigma_t.assign(per_group + num_groups, per_group + 2 * num_groups);
+        source.assign(per_group + 2 * num_groups, per_group + 3 * num_groups);
+
+        // The totals that do not depend on the group are kept by the rank that corrects the
+        // first groups, rank 0.
+        if (rank == 0)
+        {
+          const auto cell_flags = static_cast<std::uint64_t>(flags[n]);
+          if ((cell_flags & is_exact_neighbor_flag) != 0)
+            ++((cell_flags & integrated_exactly_flag) != 0 ? exact_neighbor_count
+                                                           : exact_neighbor_fallback_count);
+          if ((cell_flags & is_source_flag) != 0)
+          {
+            source_angle_fraction += per_group[3 * num_groups];
+            if ((cell_flags & integrated_exactly_flag) == 0)
+              log.Log0Warning() << GetName() << ": cell " << global_ids[n]
+                                << " containing the point source at "
+                                << source_point.location.PrintStr()
+                                << " has a face that is not directly visible from the source. "
+                                   "Its flux is projected from quadrature points, which is "
+                                   "inaccurate near the source.";
+          }
         }
 
-        CorrectCellBalance(cell.global_id,
-                           cell.orientations,
-                           cell.vacuum_boundary_faces,
-                           cell.sigma_t,
-                           cell.projected_integral,
-                           cell.source,
-                           cell.leakage,
+        const double largest_change = owned_summary.largest_change;
+        CorrectCellBalance(global_ids[n],
+                           orientations,
+                           vacuum_boundary_faces,
+                           sigma_t,
+                           projected_integral,
+                           source,
+                           leakage,
                            alpha,
                            leakage_fallback,
-                           summary,
-                           out_flow_);
-        for (size_t g = 0; g < num_groups_; ++g)
-          all_alpha[idx * num_groups_ + g] = alpha[g];
+                           owned_summary,
+                           out_flow_,
+                           first_group);
+        if (owned_summary.largest_change != largest_change)
+          largest_change_position = num_corrected;
+        // The corrected leakage out of the cell is what the cells downwind of it read.
+        for (size_t f = 0; f < cell_num_faces; ++f)
+          if (orientations[f] == FOOUTGOING)
+            std::copy(leakage[f].begin(), leakage[f].end(), values + f * num_groups);
+        std::copy(alpha.begin(),
+                  alpha.end(),
+                  owned_alpha.begin() + static_cast<std::ptrdiff_t>(n * num_groups));
         ++num_corrected;
 
-        for (size_t f = 0; f < cell_num_faces; ++f)
-          if (cell.orientations[f] == FOOUTGOING and cell.neighbors[f] != no_neighbor)
+        for (size_t k = face_begin[n]; k < face_begin[n + 1]; ++k)
+          if (face_orientations[k] == FOOUTGOING and face_neighbor_cells[k] != no_cell)
           {
-            const size_t downwind = cell_index.at(cell.neighbors[f]);
-            if (--cells[downwind].pending_inflows == 0)
-              ready.emplace(cells[downwind].global_id, downwind);
+            const size_t downwind = face_neighbor_cells[k];
+            if (--pending_inflows[downwind] == 0)
+              ready.emplace(global_ids[downwind], downwind);
           }
       }
-      OpenSnLogicalErrorIf(num_corrected != cells.size(),
+      OpenSnLogicalErrorIf(num_corrected != total_cells,
                            GetName() +
                              ": the cells cannot be ordered outward from the point "
                              "source at " +
                              source_point.location.PrintStr() +
                              " because their face orientations form a cycle.");
     });
+  rank_values.clear();
 
-  // Send each rank the scale factors of its cells.
-  std::vector<double> local_alpha(num_local_cells * num_groups_, 1.0);
-  constexpr int alpha_tag = 7651;
-  if (opensn::mpi_comm.rank() == 0)
+  // Every rank receives the scale factors of its cells from each correcting rank.
+  std::vector<double> local_alpha;
+  if (num_ranks == 1)
+    local_alpha = std::move(owned_alpha);
+  else
   {
-    size_t offset = 0;
-    for (int rank = 0; rank < num_ranks; ++rank)
+    local_alpha.assign(num_local_cells * num_groups_, 1.0);
+    std::vector<std::vector<double>> received(num_correction_ranks);
+    std::vector<mpi::Request> requests;
+    for (size_t owner = 0; owner < num_correction_ranks; ++owner)
+      if (owner != rank and num_local_cells > 0)
+      {
+        received[owner].resize(num_local_cells * OwnedGroupCount(owner));
+        requests.push_back(opensn::mpi_comm.irecv(static_cast<int>(owner),
+                                                  mpi::Tag{alpha_tag},
+                                                  received[owner].data(),
+                                                  static_cast<int>(received[owner].size())));
+      }
+    if (corrects)
+      for (size_t r = 0; r < num_ranks; ++r)
+      {
+        const size_t count = (rank_first_cell[r + 1] - rank_first_cell[r]) * num_owned_groups;
+        if (r != rank and count > 0)
+          requests.push_back(
+            opensn::mpi_comm.isend(static_cast<int>(r),
+                                   mpi::Tag{alpha_tag},
+                                   owned_alpha.data() + rank_first_cell[r] * num_owned_groups,
+                                   static_cast<int>(count)));
+      }
+    mpi::wait_all(requests);
+    for (size_t owner = 0; owner < num_correction_ranks; ++owner)
     {
-      const size_t count = static_cast<size_t>(cells_per_rank[rank]) * num_groups_;
-      if (rank == 0)
-        std::copy_n(all_alpha.begin(), count, local_alpha.begin());
-      else
-        opensn::mpi_comm.send(
-          rank, mpi::Tag{alpha_tag}, all_alpha.data() + offset, static_cast<int>(count));
-      offset += count;
+      const size_t owner_first_group =
+        CorrectionFirstGroup(owner, num_correction_ranks, num_groups_);
+      const size_t owner_num_groups = OwnedGroupCount(owner);
+      const double* alpha = owner == rank
+                              ? owned_alpha.data() + rank_first_cell[rank] * owner_num_groups
+                              : received[owner].data();
+      for (size_t n = 0; n < num_local_cells; ++n)
+        for (size_t g = 0; g < owner_num_groups; ++g)
+          local_alpha[n * num_groups_ + owner_first_group + g] = alpha[n * owner_num_groups + g];
     }
   }
-  else
-    opensn::mpi_comm.recv(
-      0, mpi::Tag{alpha_tag}, local_alpha.data(), static_cast<int>(local_alpha.size()));
+
+  // Totals of the correction on rank 0. A cell counts as corrected by more than 1% when one of its
+  // groups is, which the rank that owns the cell sees from its scale factors.
+  {
+    constexpr double significant_relative_change = 0.01;
+    std::uint64_t mismatched_cells = 0;
+    for (size_t n = 0; n < num_local_cells; ++n)
+      for (size_t g = 0; g < num_groups_; ++g)
+        if (std::abs(local_alpha[n * num_groups_ + g] - 1.0) > significant_relative_change)
+        {
+          ++mismatched_cells;
+          break;
+        }
+    if (num_ranks > 1)
+      opensn::mpi_comm.all_reduce(mismatched_cells, mpi::op::sum<std::uint64_t>());
+    std::array<double, 9> reals = {owned_summary.original_outgoing_sum,
+                                   owned_summary.outgoing_change_sum,
+                                   owned_summary.max_relative_outgoing_change,
+                                   owned_summary.min_alpha,
+                                   owned_summary.max_alpha,
+                                   owned_summary.max_balance_residual,
+                                   owned_summary.largest_change,
+                                   owned_summary.largest_change_alpha,
+                                   0.0};
+    std::array<std::uint64_t, 10> counts = {owned_summary.mismatched_cell_group_count,
+                                            owned_summary.leakage_fallback_count,
+                                            owned_summary.largest_change_cell,
+                                            owned_summary.largest_change_group,
+                                            largest_change_position,
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                            0};
+    for (size_t band = 0; band < owned_summary.alpha_histogram.size(); ++band)
+      counts[5 + band] = owned_summary.alpha_histogram[band];
+    std::vector<double> all_reals;
+    std::vector<std::uint64_t> all_counts;
+    if (rank == 0)
+    {
+      all_reals.resize(num_ranks * reals.size());
+      all_counts.resize(num_ranks * counts.size());
+    }
+    if (num_ranks > 1)
+    {
+      opensn::mpi_comm.gather(reals.data(), static_cast<int>(reals.size()), all_reals.data(), 0);
+      opensn::mpi_comm.gather(counts.data(), static_cast<int>(counts.size()), all_counts.data(), 0);
+    }
+    else
+    {
+      std::copy(reals.begin(), reals.end(), all_reals.begin());
+      std::copy(counts.begin(), counts.end(), all_counts.begin());
+    }
+    if (rank == 0)
+    {
+      summary.mismatched_cell_count += mismatched_cells;
+      summary.num_cells += total_cells;
+      size_t best_position = no_cell;
+      for (size_t owner = 0; owner < num_correction_ranks; ++owner)
+      {
+        const double* owner_reals = all_reals.data() + owner * reals.size();
+        const std::uint64_t* owner_counts = all_counts.data() + owner * counts.size();
+        summary.original_outgoing_sum += owner_reals[0];
+        summary.outgoing_change_sum += owner_reals[1];
+        summary.max_relative_outgoing_change =
+          std::max(summary.max_relative_outgoing_change, owner_reals[2]);
+        summary.min_alpha = std::min(summary.min_alpha, owner_reals[3]);
+        summary.max_alpha = std::max(summary.max_alpha, owner_reals[4]);
+        summary.max_balance_residual = std::max(summary.max_balance_residual, owner_reals[5]);
+        summary.mismatched_cell_group_count += owner_counts[0];
+        summary.leakage_fallback_count += owner_counts[1];
+        for (size_t band = 0; band < summary.alpha_histogram.size(); ++band)
+          summary.alpha_histogram[band] += owner_counts[5 + band];
+        // The first pair, in the order of correction and of the groups, with the largest change.
+        const bool larger = owner_reals[6] > summary.largest_change;
+        const bool earlier =
+          owner_reals[6] == summary.largest_change and owner_counts[4] < best_position;
+        if (owner_reals[6] > 0.0 and (larger or earlier))
+        {
+          summary.largest_change = owner_reals[6];
+          summary.largest_change_alpha = owner_reals[7];
+          summary.largest_change_cell = owner_counts[2];
+          summary.largest_change_group = owner_counts[3];
+          best_position = owner_counts[4];
+        }
+      }
+    }
+  }
+
+  // The diagnostics file lists the scale factor and residual of every cell and group on rank 0,
+  // in the order of correction.
+  if (summary.keep_cells)
+  {
+    std::vector<std::vector<double>> owner_alphas(rank == 0 ? num_correction_ranks : 0);
+    std::vector<std::vector<double>> owner_residuals(rank == 0 ? num_correction_ranks : 0);
+    std::vector<mpi::Request> requests;
+    if (rank == 0)
+    {
+      owner_alphas[0] = std::move(owned_summary.cell_alphas);
+      owner_residuals[0] = std::move(owned_summary.cell_residuals);
+      for (size_t owner = 1; owner < num_correction_ranks; ++owner)
+      {
+        owner_alphas[owner].resize(total_cells * OwnedGroupCount(owner));
+        owner_residuals[owner].resize(total_cells * OwnedGroupCount(owner));
+        if (not owner_alphas[owner].empty())
+        {
+          requests.push_back(opensn::mpi_comm.irecv(static_cast<int>(owner),
+                                                    mpi::Tag{diagnostics_tag},
+                                                    owner_alphas[owner].data(),
+                                                    static_cast<int>(owner_alphas[owner].size())));
+          requests.push_back(
+            opensn::mpi_comm.irecv(static_cast<int>(owner),
+                                   mpi::Tag{diagnostics_tag + 1},
+                                   owner_residuals[owner].data(),
+                                   static_cast<int>(owner_residuals[owner].size())));
+        }
+      }
+    }
+    else if (corrects and not owned_summary.cell_alphas.empty())
+    {
+      requests.push_back(
+        opensn::mpi_comm.isend(0,
+                               mpi::Tag{diagnostics_tag},
+                               owned_summary.cell_alphas.data(),
+                               static_cast<int>(owned_summary.cell_alphas.size())));
+      requests.push_back(
+        opensn::mpi_comm.isend(0,
+                               mpi::Tag{diagnostics_tag + 1},
+                               owned_summary.cell_residuals.data(),
+                               static_cast<int>(owned_summary.cell_residuals.size())));
+    }
+    mpi::wait_all(requests);
+    if (rank == 0)
+    {
+      summary.cell_ids.insert(
+        summary.cell_ids.end(), owned_summary.cell_ids.begin(), owned_summary.cell_ids.end());
+      for (size_t n = 0; n < total_cells; ++n)
+        for (size_t owner = 0; owner < num_correction_ranks; ++owner)
+        {
+          const size_t owner_num_groups = OwnedGroupCount(owner);
+          for (size_t g = 0; g < owner_num_groups; ++g)
+          {
+            summary.cell_alphas.push_back(owner_alphas[owner][n * owner_num_groups + g]);
+            summary.cell_residuals.push_back(owner_residuals[owner][n * owner_num_groups + g]);
+          }
+        }
+    }
+  }
 
   // Apply the correction to the projected flux. Where the outgoing faces share the source
   // equally the factor is one and the flux is kept.
