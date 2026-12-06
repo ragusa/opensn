@@ -4472,6 +4472,7 @@ UncollidedProblem::UpdateBalance(const SourcePoint& source_point)
       source_strength_ += strength[g];
     }
 
+  std::vector<std::uint64_t> dofs;
   for (const auto& cell : grid_->GetLocalCells())
   {
     const uint64_t c = cell->local_id;
@@ -4481,12 +4482,13 @@ UncollidedProblem::UpdateBalance(const SourcePoint& source_point)
     const auto& intV_shapeI = unit_cell_matrices_[c].intV_shapeI;
 
     // Removal rate in cell
+    dofs.resize(cell_num_nodes);
+    for (size_t i = 0; i < cell_num_nodes; ++i)
+      dofs[i] = sdm.MapDOFLocal(*cell, i);
     for (size_t g = 0; g < num_groups_; ++g)
       for (size_t i = 0; i < cell_num_nodes; ++i)
-      {
-        const auto ir = sdm.MapDOFLocal(*cell, i);
-        physical_removal_ += sigma_t[g] * destination_phi_[ir * num_groups_ + g] * intV_shapeI(i);
-      }
+        physical_removal_ +=
+          sigma_t[g] * destination_phi_[dofs[i] * num_groups_ + g] * intV_shapeI(i);
   }
 
   const auto swf = SpatialWeightFunction::FromCoordinateType(grid_->GetCoordinateSystem());
@@ -4526,64 +4528,145 @@ UncollidedProblem::AccumulateMoments(const Vector3& pt_loc)
 {
   CALI_CXX_MARK_SCOPE("AccumulateMoments");
 
+  if (moments_.empty())
+    return;
   const auto& sdm = *discretization_;
-  const auto swf = SpatialWeightFunction::FromCoordinateType(grid_->GetCoordinateSystem());
+  const size_t num_cells = grid_->GetLocalCellCount();
+  const size_t num_moments = moments_.size();
+  const size_t num_threads =
+    std::min<size_t>(std::max(1U, opensn_num_threads), std::max<size_t>(1, num_cells));
+  std::atomic<size_t> next_cell = 0;
+  std::exception_ptr worker_exception;
+  std::mutex exception_mutex;
 
-  for (const auto& cell : grid_->GetLocalCells())
+  // Each cell is projected on its own: the moment of the projected flux, with the direction of
+  // the source, is projected on the cell for every moment and group. The cell mass matrix is
+  // reduced once, as GaussElimination does, and the reduction applied to every right-hand side,
+  // so the result is that of GaussElimination for each of them.
+  auto ProjectCells = [&](const size_t /*thread_id*/)
   {
-    const auto& cell_mapping = sdm.GetCellMapping(*cell);
-    const size_t cell_num_nodes = cell_mapping.GetNumNodes();
-    const auto fe_vol_data = cell_mapping.MakeVolumetricFiniteElementData();
-    std::vector<std::vector<Vector<double>>> moment_rhs(
-      moments_.size(),
-      std::vector<Vector<double>>(num_groups_, Vector<double>(cell_num_nodes, 0.0)));
-
-    for (const auto& qp : fe_vol_data.GetQuadraturePointIndices())
+    try
     {
-      const auto& qp_xyz = fe_vol_data.QPointXYZ(qp);
-      const auto omega = ComputeOmega(pt_loc, qp_xyz);
-      OpenSnLogicalErrorIf(omega.Norm() == 0.0,
-                           GetName() + ": point source coincides with a volume quadrature point.");
-      const double theta = std::acos(std::clamp(omega.z, -1.0, 1.0));
-      const double varphi = std::atan2(omega.y, omega.x);
-      const double weighted_jacobian = (*swf)(qp_xyz)*fe_vol_data.JxW(qp);
-
-      std::vector<double> phi_qp(num_groups_, 0.0);
-      for (size_t j = 0; j < cell_num_nodes; ++j)
+      std::vector<double> phi_qp(num_groups_);
+      std::vector<double> harmonics(num_moments);
+      // Right-hand sides, indexed [(moment * groups + group) * nodes + node].
+      std::vector<double> rhs;
+      std::vector<double> reduced;
+      std::vector<double> multipliers;
+      std::vector<std::uint64_t> dofs;
+      for (size_t cell_index = next_cell.fetch_add(1); cell_index < num_cells;
+           cell_index = next_cell.fetch_add(1))
       {
-        const auto jr = sdm.MapDOFLocal(*cell, j);
-        const double shape = fe_vol_data.ShapeValue(j, qp);
-        for (size_t g = 0; g < num_groups_; ++g)
-          phi_qp[g] += shape * destination_phi_[jr * num_groups_ + g];
-      }
+        const auto& cell = grid_->GetLocalCell(cell_index);
+        const auto& cell_mapping = sdm.GetCellMapping(cell);
+        const size_t n = cell_mapping.GetNumNodes();
+        const auto fe_vol_data = cell_mapping.MakeVolumetricFiniteElementData();
+        rhs.assign(num_moments * num_groups_ * n, 0.0);
+        dofs.resize(n);
+        for (size_t i = 0; i < n; ++i)
+          dofs[i] = sdm.MapDOFLocal(cell, i);
 
-      for (size_t moment_index = 0; moment_index < moments_.size(); ++moment_index)
-      {
-        const auto& moment = moments_[moment_index];
-        const double harmonic = Ylm(moment.ell, moment.m, varphi, theta);
-        for (size_t i = 0; i < cell_num_nodes; ++i)
+        for (const auto& qp : fe_vol_data.GetQuadraturePointIndices())
         {
-          const double weight = fe_vol_data.ShapeValue(i, qp) * harmonic * weighted_jacobian;
+          const auto& qp_xyz = fe_vol_data.QPointXYZ(qp);
+          const auto omega = ComputeOmega(pt_loc, qp_xyz);
+          OpenSnLogicalErrorIf(omega.Norm() == 0.0,
+                               GetName() +
+                                 ": point source coincides with a volume quadrature point.");
+          const double theta = std::acos(std::clamp(omega.z, -1.0, 1.0));
+          const double varphi = std::atan2(omega.y, omega.x);
+          // The coordinate systems are Cartesian, whose spatial weight is one.
+          const double weighted_jacobian = fe_vol_data.JxW(qp);
+
+          std::fill(phi_qp.begin(), phi_qp.end(), 0.0);
+          for (size_t j = 0; j < n; ++j)
+          {
+            const auto jr = dofs[j];
+            const double shape = fe_vol_data.ShapeValue(j, qp);
+            for (size_t g = 0; g < num_groups_; ++g)
+              phi_qp[g] += shape * destination_phi_[jr * num_groups_ + g];
+          }
+
+          for (size_t k = 0; k < num_moments; ++k)
+            harmonics[k] = Ylm(moments_[k].ell, moments_[k].m, varphi, theta);
+          for (size_t k = 0; k < num_moments; ++k)
+            for (size_t i = 0; i < n; ++i)
+            {
+              const double weight =
+                fe_vol_data.ShapeValue(i, qp) * harmonics[k] * weighted_jacobian;
+              double* moment_rhs = rhs.data() + k * num_groups_ * n + i;
+              for (size_t g = 0; g < num_groups_; ++g)
+                moment_rhs[g * n] += phi_qp[g] * weight;
+            }
+        }
+
+        // Forward elimination of the mass matrix, as GaussElimination (no pivoting).
+        const auto& mass = unit_cell_matrices_[cell.local_id].intV_shapeI_shapeJ;
+        reduced.resize(n * n);
+        multipliers.assign(n * n, 0.0);
+        for (size_t r = 0; r < n; ++r)
+          for (size_t c = 0; c < n; ++c)
+            reduced[r * n + c] = mass(r, c);
+        for (size_t i = 0; i + 1 < n; ++i)
+        {
+          const double factor = 1.0 / reduced[i * n + i];
+          for (size_t j = i + 1; j < n; ++j)
+          {
+            const double val = reduced[j * n + i] * factor;
+            multipliers[j * n + i] = val;
+            for (size_t k = i + 1; k < n; ++k)
+              reduced[j * n + k] -= val * reduced[i * n + k];
+          }
+        }
+
+        for (size_t k = 0; k < num_moments; ++k)
           for (size_t g = 0; g < num_groups_; ++g)
-            moment_rhs[moment_index][g](i) += phi_qp[g] * weight;
+          {
+            double* b = rhs.data() + (k * num_groups_ + g) * n;
+            for (size_t i = 0; i + 1 < n; ++i)
+            {
+              const double bi = b[i];
+              for (size_t j = i + 1; j < n; ++j)
+                b[j] -= multipliers[j * n + i] * bi;
+            }
+            for (size_t step = 0; step < n; ++step)
+            {
+              const size_t i = n - 1 - step;
+              double bi = b[i];
+              for (size_t j = i + 1; j < n; ++j)
+                bi -= reduced[i * n + j] * b[j];
+              b[i] = bi / reduced[i * n + i];
+            }
+          }
+        for (size_t k = 0; k < num_moments; ++k)
+        {
+          auto& moment = accumulated_moments_[k];
+          for (size_t i = 0; i < n; ++i)
+          {
+            double* destination = moment.data() + dofs[i] * num_groups_;
+            const double* solution = rhs.data() + k * num_groups_ * n + i;
+            for (size_t g = 0; g < num_groups_; ++g)
+              destination[g] += solution[g * n];
+          }
         }
       }
     }
+    catch (...)
+    {
+      next_cell.store(num_cells);
+      std::scoped_lock lock(exception_mutex);
+      if (not worker_exception)
+        worker_exception = std::current_exception();
+    }
+  };
 
-    for (size_t moment_index = 0; moment_index < moments_.size(); ++moment_index)
-      for (size_t g = 0; g < num_groups_; ++g)
-      {
-        auto mass_matrix = unit_cell_matrices_[cell->local_id].intV_shapeI_shapeJ;
-        GaussElimination(
-          mass_matrix, moment_rhs[moment_index][g], static_cast<int>(cell_num_nodes));
-        for (size_t i = 0; i < cell_num_nodes; ++i)
-        {
-          const auto ir = sdm.MapDOFLocal(*cell, i);
-          accumulated_moments_[moment_index][ir * num_groups_ + g] +=
-            moment_rhs[moment_index][g](i);
-        }
-      }
-  }
+  WorkerThreads workers(num_threads > 0 ? num_threads - 1 : 0);
+  for (size_t thread_id = 1; thread_id < num_threads; ++thread_id)
+    workers.Launch(ProjectCells, thread_id);
+  ProjectCells(0);
+  workers.JoinAll();
+  if (worker_exception)
+    std::rethrow_exception(worker_exception);
 }
 
 void
