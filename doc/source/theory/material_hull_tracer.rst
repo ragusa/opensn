@@ -55,17 +55,18 @@ faces of the mesh and keeps a face when
 - it is a domain-boundary face. Its far side is the *exterior*, a material of its
   own with a zero cross section.
 
-A kept face is turned into triangles in the same way the piecewise-linear
-spatial discretization defines the surface of a cell: it is split into one
-triangle per edge around the face centroid, which is the average of the face
-vertices. The tracer therefore sees the faceted geometry of the solver,
-including for non-planar faces, and each hull triangle is a side triangle of the
-discretization, identified by its cell, face and side.
+A kept face with more than three vertices is turned into triangles in the same
+way the piecewise-linear spatial discretization defines the surface of a cell:
+it is split into one triangle per edge around the face centroid, which is the
+average of the face vertices. The tracer therefore sees the faceted geometry of
+the solver, including for non-planar faces, and each such hull triangle is a
+side triangle of the discretization, identified by its cell, face and side.
 
-A face with three vertices is planar, so splitting it does not change the
-surface. It is split all the same: the rule is then the same for every face, at
-the cost of three times as many triangles on tetrahedral meshes and of about one
-fifth more tracing time there.
+A face with three vertices is planar, so splitting it would not change the
+surface: it is kept as one triangle, with side 0. On a tetrahedral mesh this
+gives a third of the triangles of the split, and no edges or vertices inside a
+face for a segment to pass through. Two neighboring faces share their mesh
+edges whether or not they are split, so the hull stays closed.
 
 Each triangle stores its three vertices, the material on each side, the boundary
 id of a boundary face, and the cell, face and side it comes from. The normal

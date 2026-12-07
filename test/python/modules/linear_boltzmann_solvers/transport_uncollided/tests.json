@@ -1680,7 +1680,7 @@
       {
         "type": "KeyValuePair",
         "key": "Crossings                =",
-        "goldvalue": 2565368.0,
+        "goldvalue": 2566106.0,
         "abs_tol": 0.0
       },
       {
@@ -1764,7 +1764,7 @@
       {
         "type": "KeyValuePair",
         "key": "Crossings                =",
-        "goldvalue": 2565368.0,
+        "goldvalue": 2566106.0,
         "abs_tol": 0.0
       },
       {
@@ -1842,7 +1842,7 @@
       {
         "type": "KeyValuePair",
         "key": "Crossings                =",
-        "goldvalue": 19144.0,
+        "goldvalue": 19168.0,
         "abs_tol": 0.0
       },
       {
@@ -1920,7 +1920,7 @@
       {
         "type": "KeyValuePair",
         "key": "Crossings                =",
-        "goldvalue": 19144.0,
+        "goldvalue": 19168.0,
         "abs_tol": 0.0
       },
       {
