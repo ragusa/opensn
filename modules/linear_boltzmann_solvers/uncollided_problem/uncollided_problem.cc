@@ -2541,28 +2541,32 @@ UncollidedProblem::TraceVolumetricRay(const Cell& cell,
   constexpr double tolerance = 1.0e-12;
   HullStatistics& statistics = ThreadHullStatistics();
 
-  // The pieces of the ray between the reflecting planes, each folded back into the domain.
-  breakpoints.assign({0.0, 1.0});
-  for (const auto& plane : reflection_planes_)
-  {
-    const double denominator = plane.normal.Dot(unfolded);
-    if (std::abs(denominator) <= tolerance * length)
-      continue;
-    const double t = (plane.offset - plane.normal.Dot(point)) / denominator;
-    if (t > tolerance and t < 1.0 - tolerance)
-      breakpoints.push_back(t);
-  }
-  std::sort(breakpoints.begin(), breakpoints.end());
-
   for (size_t attempt = 0; attempt <= num_start_displacements; ++attempt)
   {
+    // The pieces of the ray between the reflecting planes, each folded back into the domain. A
+    // displaced start point moves the whole unfolded ray, its end excepted, and with it the
+    // points where the ray meets the reflecting planes: one of them can lie on the edge where a
+    // material interface meets a reflecting plane.
+    const Vector3 ray_start =
+      attempt > 0 ? DisplaceStartPoint(point, to_centroid, attempt) : point;
+    const Vector3 ray = attempt > 0 ? (point + unfolded) - ray_start : unfolded;
+    breakpoints.assign({0.0, 1.0});
+    for (const auto& plane : reflection_planes_)
+    {
+      const double denominator = plane.normal.Dot(ray);
+      if (std::abs(denominator) <= tolerance * length)
+        continue;
+      const double t = (plane.offset - plane.normal.Dot(ray_start)) / denominator;
+      if (t > tolerance and t < 1.0 - tolerance)
+        breakpoints.push_back(t);
+    }
+    std::sort(breakpoints.begin(), breakpoints.end());
+
     pieces.clear();
     for (size_t interval = 0; interval + 1 < breakpoints.size(); ++interval)
     {
-      auto [piece_start, piece_end] = FoldSegment(
-        point, unfolded, breakpoints[interval], breakpoints[interval + 1], reflection_planes_);
-      if (pieces.empty() and attempt > 0)
-        piece_start = DisplaceStartPoint(piece_start, to_centroid, attempt);
+      const auto [piece_start, piece_end] = FoldSegment(
+        ray_start, ray, breakpoints[interval], breakpoints[interval + 1], reflection_planes_);
       pieces.push_back({piece_start, piece_end});
     }
     ++statistics.paths;
