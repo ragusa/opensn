@@ -1781,6 +1781,7 @@ UncollidedProblem::ComputeHullOpticalDepth(const Cell& cell,
   thread_local HullCrossings crossings;
   thread_local std::vector<double> lengths;
   thread_local std::vector<double> piece_lengths;
+  thread_local std::vector<double> displaced_breakpoints;
 
   const std::uint32_t exterior = hull_->GetExteriorIndex();
   const std::uint32_t num_materials = exterior + 1;
@@ -1835,19 +1836,42 @@ UncollidedProblem::ComputeHullOpticalDepth(const Cell& cell,
   for (size_t attempt = 0; attempt <= num_start_displacements and not consistent; ++attempt)
   {
     // The pieces of the path between the reflecting planes, each folded back into the domain.
-    // A displaced start point changes the first piece only.
-    pieces.clear();
-    for (size_t interval = 0; interval + 1 < breakpoints.size(); ++interval)
+    // A displaced start point moves the whole unfolded path, and with it the points where the
+    // path meets the reflecting planes: one of them can lie on the edge where a material
+    // interface meets a reflecting plane, which a displaced first piece alone would not leave.
+    Vector3 path_start = qp_xyz;
+    Vector3 path_direction = unfolded_direction;
+    const std::vector<double>* path_breakpoints = &breakpoints;
+    if (attempt > 0)
     {
-      auto [piece_start, piece_end] = FoldSegment(qp_xyz,
-                                                  unfolded_direction,
-                                                  breakpoints[interval],
-                                                  breakpoints[interval + 1],
-                                                  source_point.reflection_planes);
+      path_start = DisplaceStartPoint(qp_xyz, to_centroid, attempt);
+      path_direction = source_point.location - path_start;
+      if (not source_point.reflection_planes.empty())
+      {
+        displaced_breakpoints.assign({0.0, 1.0});
+        for (const auto& plane : source_point.reflection_planes)
+        {
+          const double denominator = plane.normal.Dot(path_direction);
+          if (denominator == 0.0)
+            continue;
+          const double t = (plane.offset - plane.normal.Dot(path_start)) / denominator;
+          if (t > tolerance and t < 1.0 - tolerance)
+            displaced_breakpoints.push_back(t);
+        }
+        std::sort(displaced_breakpoints.begin(), displaced_breakpoints.end());
+        path_breakpoints = &displaced_breakpoints;
+      }
+    }
+    pieces.clear();
+    for (size_t interval = 0; interval + 1 < path_breakpoints->size(); ++interval)
+    {
+      const auto [piece_start, piece_end] = FoldSegment(path_start,
+                                                        path_direction,
+                                                        (*path_breakpoints)[interval],
+                                                        (*path_breakpoints)[interval + 1],
+                                                        source_point.reflection_planes);
       if ((piece_end - piece_start).Norm() <= tolerance)
         continue;
-      if (pieces.empty() and attempt > 0)
-        piece_start = DisplaceStartPoint(piece_start, to_centroid, attempt);
       pieces.push_back({piece_start, piece_end});
     }
     if (attempt > 0)

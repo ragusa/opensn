@@ -381,7 +381,10 @@ rank 0 and orders them by global cell id.
 - If the check fails, the start point is displaced into the cell by about
   :math:`10^{-10}` of its distance to the cell centroid, slightly sideways so
   that it also leaves any plane of symmetry, and the path is traced again, up
-  to four times. The number of retries is logged: a path traced again twice
+  to four times. For an image source, the whole unfolded path is moved with
+  its start point, so the points where it meets the reflecting planes move
+  too: one of them can lie on the edge where a material interface meets a
+  reflecting plane. The number of retries is logged: a path traced again twice
   counts twice.
 - A path to a physical source on a vacuum boundary can reach the source from the
   exterior, through a vacuum region of a non-convex domain. It crosses one of
