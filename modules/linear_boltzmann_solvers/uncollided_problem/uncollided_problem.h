@@ -719,6 +719,9 @@ protected:
   /// (method = "ray_trace").
   bool ray_trace_all_cells_ = false;
   HullSearch hull_search_ = HullSearch::SEGMENT;
+  /// Search of the paths to image sources, which every cell is traced to whatever the method:
+  /// "auto" is resolved as for method = "ray_trace".
+  HullSearch hull_image_search_ = HullSearch::SEGMENT;
   /// Number of bins along each side of a face of the direction grid.
   unsigned int hull_direction_bins_ = 0;
   /// Largest number of triangles in a leaf of the hierarchy of the "bvh" tracer.

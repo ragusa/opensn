@@ -345,7 +345,9 @@ crossings of a path. Its default, ``"auto"``, is resolved by ``ResolveHullSearch
 when the problem is constructed: ``"source_directions"`` with
 ``method="ray_trace"``, where the table of a source serves every cell, and
 ``"segment"`` with ``method="sweep"``, where it would serve the near-source
-cells only. ``BuildMaterialHull`` logs the search in use.
+cells only. The paths to image sources are traced from every cell with either
+method, so for them ``"auto"`` is always ``"source_directions"``.
+``BuildMaterialHull`` logs the searches in use.
 
 - ``"segment"``: ``Trace``, for every path.
 - ``"cell_shaft"``: each thread keeps the candidates of the cell and source it

@@ -667,6 +667,8 @@ UncollidedProblem::UncollidedProblem(const InputParameters& params)
     ray_trace_all_cells_(params.GetParamValue<std::string>("method") == "ray_trace"),
     hull_search_(ResolveHullSearch(params.GetParamValue<std::string>("hull_tracer_search"),
                                    params.GetParamValue<std::string>("method"))),
+    hull_image_search_(
+      ResolveHullSearch(params.GetParamValue<std::string>("hull_tracer_search"), "ray_trace")),
     hull_direction_bins_(params.GetParamValue<unsigned int>("hull_tracer_direction_bins")),
     hull_leaf_size_(params.GetParamValue<unsigned int>("hull_tracer_leaf_size")),
     hull_tracer_statistics_(params.GetParamValue<bool>("hull_tracer_statistics")),
@@ -1820,6 +1822,10 @@ UncollidedProblem::BuildMaterialHull()
   else if (hull_search_ == HullSearch::SOURCE_DIRECTIONS)
     search = "\"source_directions\" with " + std::to_string(hull_direction_bins_) + " bins";
   log.Log() << "Material hull: search " << search;
+  if (unfolded_hull_ and hull_image_search_ != hull_search_)
+    log.Log() << "Material hull: search of the paths to image sources \""
+              << (hull_image_search_ == HullSearch::SOURCE_DIRECTIONS ? "source_directions" : "segment")
+              << "\"";
 }
 
 void
@@ -2198,7 +2204,7 @@ UncollidedProblem::ProjectReflectedImageSources(const unsigned int progress_inte
   // traced with the direction grid of that source in the unfolded hull, whose paths all end at
   // the physical source. Otherwise the cells are taken once, with all the images.
   const bool by_physical_source = ray_tracer_type_ == RayTracerType::MATERIAL_HULL and
-                                  hull_search_ == HullSearch::SOURCE_DIRECTIONS;
+                                  hull_image_search_ == HullSearch::SOURCE_DIRECTIONS;
   std::vector<std::pair<size_t, size_t>> image_ranges;
   for (size_t i = 0; i < reflected_source_points_.size(); ++i)
     if (image_ranges.empty() or

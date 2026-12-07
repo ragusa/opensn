@@ -1229,7 +1229,9 @@ WrapLBS(py::module& slv)
         result to the last bit; they differ in cost and memory.
 
         ``'auto'`` is ``'source_directions'`` with ``method='ray_trace'`` and
-        ``'segment'`` with ``method='sweep'``.
+        ``'segment'`` with ``method='sweep'``, except for the paths to image
+        sources, which are traced from every cell with either method and use
+        ``'source_directions'``.
 
         ``'segment'`` searches the hull for every path.
 
